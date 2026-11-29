@@ -1,87 +1,90 @@
-import streamlit as st
-import pandas as pd
-import numpy as np
-import requests, time, math
+import os,time,json,threading,queue
+import requests,numpy as np,pandas as pd,streamlit as st
+st.set_page_config(page_title='FX signal lab',layout='wide')
+def key(n):
+    try:return st.secrets.get(n,os.getenv(n,''))
+    except Exception:return os.getenv(n,'')
+def indicators(a):
+    s=pd.Series(a,dtype=float); e=s.ewm(span=9,adjust=False).mean(); f=s.ewm(span=21,adjust=False).mean(); d=s.diff(); up=d.clip(lower=0).ewm(alpha=1/14,adjust=False).mean(); dn=(-d.clip(upper=0)).ewm(alpha=1/14,adjust=False).mean(); r=100*up/(up+dn).replace(0,np.nan); m=s.ewm(span=12,adjust=False).mean()-s.ewm(span=26,adjust=False).mean(); h=m-m.ewm(span=9,adjust=False).mean(); mid=s.rolling(20).mean(); sd=s.rolling(20).std(); return e,f,r,h,mid,sd
 
-st.set_page_config(page_title='Pair Analyzer V2', page_icon='📈')
-st.title('📈 Pair Analyzer V2')
-st.caption('Research and paper testing only. No broker orders. Historical rates are not guaranteed probabilities.')
-market=st.radio('Market',['Regular forex','Pocket Option OTC'],horizontal=True)
-def saved_key(name):
-    try:
-        return str(st.secrets.get(name, "")).strip()
-    except Exception:
-        return ""
+def signal(a):
+    if len(a)<35:return 'WAIT'
+    e,f,r,h,mid,sd=indicators(a); i=-1; p=a[-1]
+    if e.iloc[i]>f.iloc[i] and 50<r.iloc[i]<70 and h.iloc[i]>0 and p<mid.iloc[i]+2*sd.iloc[i]:return 'BUY'
+    if e.iloc[i]<f.iloc[i] and 30<r.iloc[i]<50 and h.iloc[i]<0 and p>mid.iloc[i]-2*sd.iloc[i]:return 'SELL'
+    return 'WAIT'
 
-twelve_key = saved_key("TWELVE_DATA_API_KEY")
-otc_key = saved_key("OTCHARTS_API_KEY")
-st.sidebar.caption("Twelve Data: " + ("Key saved" if twelve_key else "Key not configured"))
-st.sidebar.caption("OTCharts: " + ("Key saved" if otc_key else "Key not configured"))
-key = otc_key if market.endswith("OTC") else twelve_key
-if not key:
-    st.sidebar.warning("Configure both API keys in Streamlit app Settings > Secrets.")
-pair=st.text_input('Search currency pair','EUR/USD').upper().strip().replace('/','').replace(' ','')
-if len(pair)!=6 or not pair.isalpha(): st.error('Enter a pair such as EUR/USD.'); st.stop()
-symbol=pair[:3]+'/'+pair[3:]
-
-def otc(path,params=None):
-    r=requests.get('https://otcharts.com/v1/'+path,params=params,headers={'Authorization':'Bearer '+key},timeout=20)
-    if not r.ok: raise ValueError(f'OTCharts returned HTTP {r.status_code}. Check key, selected book and plan.')
-    return r.json()
-
-def lower(w,n):
-    if not n:return 0
-    p=w/n; z=1.645
-    return (p+z*z/(2*n)-z*math.sqrt(p*(1-p)/n+z*z/(4*n*n)))/(1+z*z/n)
-
-def research(raw,step):
-    d=raw.sort_index(); d=d[~d.index.duplicated(keep='last')].dropna()
-    # Each pattern uses only the last 60 seconds; exclude gaps and overlapping outcomes.
-    k=15//step; look=60//step
-    p=d.close; r=p.pct_change(); trend=np.sign(p-p.shift(look)); mom=np.sign(p-p.shift(k)); vol=r.rolling(look).std()
-    pattern=trend.astype(str)+'|'+mom.astype(str)+'|'+(abs(r)>vol).astype(str)
-    seconds=d.index.to_series().diff().dt.total_seconds()
-    good=seconds.eq(step).rolling(look+k).sum().eq(look+k).shift(-k,fill_value=False)
-    out=pd.DataFrame({'pattern':pattern,'up':p.shift(-k)>p,'down':p.shift(-k)<p,'good':good},index=d.index)
-    cut=int(len(out)*.7); current=pattern.iloc[-1]
-    if len(d)<look+1 or not seconds.tail(look).eq(step).all(): return 'WAIT',[]
-    rows=[]; candidate='WAIT'
-    for name,col in [('BUY','up'),('SELL','down')]:
-        stats=[]
-        for part in [out.iloc[:max(0,cut-k):k],out.iloc[cut:-k:k]]:
-            m=part[(part.pattern==current)&part.good]; n=len(m); w=int(m[col].sum()); stats.append((n,w/n if n else 0,lower(w,n)))
-        rows.append({'Direction':name,'Training matches':stats[0][0],'Training hit rate':stats[0][1],'Test matches':stats[1][0],'Test hit rate':stats[1][1],'Test lower bound':stats[1][2]})
-        if all(n>=100 and lb>=.75 for n,rate,lb in stats): candidate=name
-    return candidate,rows
-
-if market.endswith('OTC') and st.button('Check API access'):
-    if not key: st.warning('Configure OTCHARTS_API_KEY in Streamlit Secrets.')
-    else:
-        try: st.json(otc('venues')); st.json(otc('usage'))
-        except Exception as e: st.error(str(e))
-if st.button('Analyze pair',type='primary'):
-    if not key: st.warning('Configure TWELVE_DATA_API_KEY in Streamlit Secrets.')
-    else:
+class Feed:
+    def __init__(self,source,pair,token):
+        self.q=queue.Queue(maxsize=20000); self.stop=threading.Event(); self.error='Connecting'; self.source=source; self.pair=pair; self.token=token; threading.Thread(target=self.run,daemon=True).start()
+    def put(self,t,p):
+        if not self.q.full():self.q.put((float(t),float(p)))
+    def run(self):
         try:
-            if market.endswith('OTC'):
-                data=otc('candles',{'venue':'otc','symbol':pair+'_otc','tf':5,'limit':5000})
-                d=pd.DataFrame(data['candles']); d.index=pd.to_datetime(pd.to_numeric(d.time)-7200,unit='s',utc=True); d['close']=pd.to_numeric(d.close); d=d.sort_index(); d=d[d.index+pd.Timedelta(seconds=5)<=pd.Timestamp.now(tz='UTC')]
-                if d.empty: raise ValueError('No completed candles returned.')
-                st.metric('Last completed candle',f'{d.close.iloc[-1]:.6f}'); st.line_chart(d.close.tail(500)); st.write('Latest candle timestamp (UTC):',str(d.index[-1])); st.write('Rows:',len(d)); st.write('Reported gaps:',data.get('gaps','Not reported'))
-                candidate,rows=research(d,5); st.dataframe(rows,hide_index=True); st.info('Historical candle research candidate: '+candidate); st.warning('LIVE SIGNAL: WAIT — 5-second candle closes are only a proxy for actual broker entries and settlements; live tick validation is not connected.')
+            if self.source=='Synthetic demo':
+                rng=np.random.default_rng(); p=1.08
+                while not self.stop.wait(.5):
+                    p+=rng.normal(0,.00004); self.put(time.time(),p); self.error='Synthetic feed'
+            elif self.source=='OTCharts OTC':
+                with requests.get('https://otcharts.com/v1/stream',params={'venue':'otc','symbol':self.pair},headers={'Authorization':'Bearer '+self.token},stream=True,timeout=(10,35)) as r:
+                    r.raise_for_status(); event=''
+                    for line in r.iter_lines(chunk_size=1,decode_unicode=True):
+                        if self.stop.is_set():break
+                        if line.startswith('event:'):event=line[6:].strip()
+                        if line.startswith('data:'):
+                            b=json.loads(line[5:]);
+                            if event=='closed':raise ValueError('Instrument closed')
+                            if event=='tick':self.put(float(b['time'])-7200,b['price']); self.error='Receiving OTC ticks'
             else:
-                r=requests.get('https://api.twelvedata.com/time_series',params={'symbol':symbol,'interval':'1min','outputsize':500,'apikey':key,'timezone':'UTC'},timeout=20)
-                if not r.ok: raise ValueError(f'Twelve Data returned HTTP {r.status_code}')
-                data=r.json(); d=pd.DataFrame(data.get('values',[]));
-                if d.empty: raise ValueError('No prices returned. Check API key, pair and market hours.')
-                d.index=pd.to_datetime(d.datetime,utc=True); d['close']=pd.to_numeric(d.close); d=d.sort_index(); st.metric('Latest reported close',f'{d.close.iloc[-1]:.6f}'); st.line_chart(d.close); st.warning('LIVE SIGNAL: WAIT — minute data cannot validate a 15-second outcome.')
-        except ValueError as e: st.error(str(e))
-        except Exception: st.error('Data retrieval or parsing failed. Check provider access and try again.')
-st.subheader('Paper research: matching tick / one-second CSV')
-up=st.file_uploader('CSV with timestamp (ISO UTC) and close or price',type='csv')
-if up:
-    try:
-        d=pd.read_csv(up); d.index=pd.to_datetime(d.timestamp,utc=True); d['close']=pd.to_numeric(d['close'] if 'close' in d else d['price']); d=d.sort_index().resample('1s').last()[['close']].dropna(); candidate,rows=research(d,1); st.dataframe(rows,hide_index=True); st.info('Historical research candidate: '+candidate)
-    except Exception: st.error('Could not analyze CSV. Verify timestamp and price columns.')
-    st.warning('LIVE SIGNAL: WAIT — uploaded history is not a live executable quote.')
-st.caption('No automatic orders, no live stream or countdown yet. Test feed alignment, latency and settlement in demo mode before any real-money use.')
+                import websocket
+                ws=websocket.create_connection('wss://ws.twelvedata.com/v1/quotes/price?apikey='+self.token,timeout=10)
+                try:
+                    ws.send(json.dumps({'action':'subscribe','params':{'symbols':self.pair}}))
+                    while not self.stop.is_set():
+                        b=json.loads(ws.recv());
+                        if b.get('event')=='price':self.put(b['timestamp'],b['price']); self.error='Receiving forex ticks'
+                        elif b.get('status')=='error':raise ValueError('Subscription rejected')
+                finally:ws.close()
+        except Exception as e:self.error='Feed stopped: '+type(e).__name__+' (check key, plan and market hours)'
+
+st.title('FX signal lab')
+st.warning('Experimental paper-trading signals only. No verified trading edge. Feed prices, Telegram latency and broker execution can differ.')
+source=st.sidebar.selectbox('Data source',['Synthetic demo','Twelve Data forex','OTCharts OTC']); pair=st.sidebar.selectbox('Pair',['EURUSD_otc','GBPUSD_otc','USDJPY_otc','AUDUSD_otc'] if source=='OTCharts OTC' else ['EUR/USD','GBP/USD','USD/JPY','AUD/USD']); expiry=st.sidebar.selectbox('Expiry / bar duration (seconds)',[5,15,30,60]); payout=st.sidebar.number_input('Simulated payout %',1,100,92); alerts=st.sidebar.checkbox('Telegram paper alerts'); token=key('OTCHARTS_API_KEY' if source=='OTCharts OTC' else 'TWELVE_DATA_API_KEY'); tg=key('TELEGRAM_BOT_TOKEN'); chat=key('TELEGRAM_CHAT_ID')
+if 'feed' not in st.session_state:st.session_state.feed=None
+if st.sidebar.button('Stop') and st.session_state.feed:st.session_state.feed.stop.set();st.session_state.feed=None
+if st.sidebar.button('Start / reset'):
+    if st.session_state.feed:st.session_state.feed.stop.set();st.session_state.feed=None
+    if source!='Synthetic demo' and not token:st.error('Missing API key in Secrets')
+    else:
+        st.session_state.feed=Feed(source,pair,token);st.session_state.lab={'config':(source,pair,expiry,payout,alerts),'bars':{},'trades':[],'last':0,'call':'WAIT','tick':0,'price':0,'telegram':''}
+@st.fragment(run_every=1)
+def dashboard():
+    feed=st.session_state.feed
+    if not feed:st.info('Select a feed and press Start / reset. Demo needs no keys.');return
+    x=st.session_state.lab; src,sym,n,pay,notify=x['config'];st.caption(f'{src} | {sym} | {n}s | {feed.error}');
+    if (source,pair,expiry,payout,alerts)!=x['config']:st.warning('Settings changed; press Start / reset to apply.')
+    while not feed.q.empty():
+        t,p=feed.q.get();
+        if t<x['tick']:continue
+        x['tick']=t;x['price']=p;b=int(t//n)*n; x['bars'][b]=p
+        for trade in x['trades']:
+            if trade['result']=='OPEN' and t>=trade['due']:
+                trade['result']='VOID' if t-trade['due']>max(2,n/2) else ('TIE' if p==trade['entry'] else ('WIN' if (p>trade['entry'])==(trade['signal']=='BUY') else 'LOSS'))
+        done=sorted(k for k in x['bars'] if k<b)
+        if done and done[-1]>x['last']:
+            x['last']=done[-1]; recent=done[-35:]; fresh=abs(time.time()-t)<3; contiguous=len(recent)==35 and all(v-u==n for u,v in zip(recent,recent[1:])) and b-recent[-1]==n
+            x['call']=signal([x['bars'][k] for k in done[-150:]]) if fresh and contiguous else 'WAIT'
+            if x['call']!='WAIT':
+                tr={'signal':x['call'],'entry':p,'due':t+n,'result':'OPEN'};x['trades'].append(tr)
+                if notify and tg and chat:
+                    msg=f'PAPER ONLY | {src} | {sym} | {x["call"]} | {n}s | entry {p:.6f} | not a verified trade recommendation'
+                    def send(message):
+                        try:requests.post('https://api.telegram.org/bot'+tg+'/sendMessage',json={'chat_id':chat,'text':message},timeout=5).raise_for_status();x['telegram']='Telegram sent'
+                        except Exception:x['telegram']='Telegram failed; check token/chat ID'
+                    threading.Thread(target=send,args=(msg,),daemon=True).start()
+        if len(x['bars'])>300:del x['bars'][min(x['bars'])]
+    stale=not x['tick'] or abs(time.time()-x['tick'])>3
+    st.metric('Experimental paper signal','WAIT' if stale else x['call']);st.caption('Stale / no recent tick' if stale else f'Latest price {x["price"]:.6f}');st.caption(x['telegram']);
+    if x['bars']:st.line_chart(pd.Series(x['bars']).rename('Price'))
+    trades=x['trades']; w=sum(t['result']=='WIN' for t in trades); l=sum(t['result']=='LOSS' for t in trades); a,b,c=st.columns(3);a.metric('Settled wins / losses',f'{w} / {l}');b.metric('Paper win rate',f'{w/(w+l):.1%}' if w+l else '—');c.metric('Paper P/L (1 unit stake)',f'{w*pay/100-l:.2f}');st.caption('Ties, voids and open contracts excluded from win rate. Entry/expiry approximated by feed ticks.');st.dataframe(pd.DataFrame(trades[-100:]),use_container_width=True)
+dashboard()
