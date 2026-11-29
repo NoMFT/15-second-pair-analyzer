@@ -9,7 +9,7 @@ def secret(k):
 def features(a):
     s=pd.Series(np.log(a)); d=s.diff(); scale=d.rolling(20).std().clip(lower=1e-10)
     return np.column_stack([(s-s.shift(k))/scale/np.sqrt(k) for k in [1,3,5,10]]+[(s.ewm(span=5).mean()-s.ewm(span=20).mean())/scale])
-def forecast(a,h):
+def forecast(a,h,minimum=.55):
     x=features(a); y=np.log(a); idx=np.arange(20,len(a)-h)
     idx=idx[np.isfinite(x[idx]).all(axis=1)]
     if len(idx)<60 or not np.isfinite(x[-1]).all():return None
@@ -26,11 +26,11 @@ def forecast(a,h):
     # Chronological evaluation: each prediction sees only already settled outcomes.
     for i in idx[::max(1,h)]:
         q=predict(i,idx[idx+h<i])
-        if q is None or q[1]<.75 or q[0]!=direction:continue
+        if q is None or q[1]<.55 or q[0]!=direction:continue
         move=y[i+h]-y[i]
         hits.append(move>0 if direction else move<0)
     accuracy=float(np.mean(hits)) if hits else None
-    qualified=agreement>=.75 and len(hits)>=30 and accuracy>=.75
+    qualified=agreement>=.55 and len(hits)>=30 and accuracy>=minimum
     return direction,agreement,accuracy,len(hits),qualified
 class Feed:
     def __init__(self,source,pairs,step,token):
@@ -88,10 +88,11 @@ class Feed:
             self.status='Feed ended — restart'
         except Exception as e:self.status='Feed unavailable: '+type(e).__name__+' — check plan/key or market hours'
 
-st.title('FX Forecast Lab — 75% historical filter')
+st.title('FX Forecast Lab — Ranked forecasts V5')
 st.warning('Experimental paper forecasts only. Historical candle-close patterns are compared with the current tick; exact expiry timing is approximate. Synthetic data is not a market feed.')
 source=st.sidebar.selectbox('Source',['Synthetic demo','Twelve Data forex','OTCharts OTC']);expiry=st.sidebar.selectbox('Forecast expiry (seconds)',[5,15,30,60]);options=[s.replace('/','')+'_otc' for s in PAIRS] if source=='OTCharts OTC' else PAIRS
-pairs=st.sidebar.multiselect('Pairs to scan (up to five)',options,default=options[:1],max_selections=5)
+pairs=st.sidebar.multiselect('Pairs to scan (up to five)',options,default=options,max_selections=5)
+minimum=st.sidebar.slider('Minimum historical win rate (%)', 50, 90, 55)/100
 step=60 if source=='Twelve Data forex' else expiry
 if source=='Twelve Data forex' and expiry<60:st.info('Forex history is one-minute resolution. Shorter expiry forecasts are disabled until sufficient same-interval tick history is collected; use 60s for immediate historical analysis.')
 if 'feed' not in st.session_state:st.session_state.feed=None
@@ -130,20 +131,25 @@ def view():
             if tr and t>=tr[0]:
                 if t-tr[0]<=2:d['results'].append(p>tr[1] if tr[2] else p<tr[1])
                 d['pending']=None
+    ranking=[]
     for s,d in states.items():
         st.subheader(s); now=time.time(); age=now-d['tick']; fresh= -2<=age<=3 and f.status in ('Receiving ticks','Synthetic prices') and not d['closed'];bars=d.get('short',{}) if src=='Twelve Data forex' and n<60 else d['bars'];ks=sorted(k for k in bars if k+n<=now);ks=ks[-501:]
         # Require a contiguous recent window; never invent missing candles.
         for j in range(len(ks)-1,0,-1):
             if ks[j]-ks[j-1]!=n:ks=ks[j:];break
-        a=np.array([bars[k] for k in ks]+([d['price']] if fresh and d['price'] else []));res=forecast(a,1) if len(a)>=65 and fresh and ks and int(d['tick']//n)*n-ks[-1]==n else None
+        a=np.array([bars[k] for k in ks]+([d['price']] if fresh and d['price'] else []));res=forecast(a,1,minimum) if len(a)>=65 and fresh and ks and int(d['tick']//n)*n-ks[-1]==n else None
         c1,c2,c3=st.columns(3)
-        c1.metric('Signal',('BUY / UP' if res[0] else 'SELL / DOWN') if res and res[4] else ('WAIT' if res else 'UNAVAILABLE'))
+        c1.metric('Qualified signal',('BUY / UP' if res[0] else 'SELL / DOWN') if res and res[4] else ('WAIT' if res else 'UNAVAILABLE'))
         c2.metric('Feed age',f'{max(0,age):.1f}s' if d['tick'] else '—')
         c3.metric('Historical win rate',f'{res[2]:.1%}' if res and res[2] is not None else '—')
         if res:
             direction,agreement,accuracy,count,qualified=res
+            st.write('Preferred direction: '+('BUY' if direction else 'SELL'))
+            if accuracy is not None and count>=30:
+                z=1.96; lower=(accuracy+z*z/(2*count)-z*np.sqrt(accuracy*(1-accuracy)/count+z*z/(4*count*count)))/(1+z*z/count)
+                ranking.append((lower,s,direction,accuracy,count,qualified))
             st.caption(f'Historical pattern match: {agreement:.1%} | 30 nearest patterns | {count} chronological evaluation cases for this direction.')
-            st.caption('Requires at least 75% pattern agreement, 75% historical evaluation accuracy and 30 evaluation cases. Ties count as non-wins. Historical rates are not future probabilities.')
+            st.caption('Requires at least 55% pattern agreement, your selected historical threshold and 30 evaluation cases. Ties count as non-wins. Historical rates are not future probabilities.')
             if not qualified:st.info('WAIT — no setup meets all historical filters.')
             if qualified and d['pending'] is None and d['tick']-d['lastcall']>=n:
                 d['pending']=(d['tick']+n,d['price'],direction);d['lastcall']=d['tick']
@@ -152,4 +158,10 @@ def view():
         if len(a):st.line_chart(pd.DataFrame({'Price':a[-100:]}),height=160)
         for store in [d['bars'],d.get('short',{})]:
             for k in sorted(store)[:-600]:del store[k]
+    st.subheader("Pair rankings — historical evidence")
+    if ranking:
+        ranking.sort(reverse=True)
+        st.dataframe(pd.DataFrame([{"Pair":s,"Direction":"BUY" if d else "SELL","Historical win rate":f"{a:.1%}","Cases":c,"Conservative score":f"{l:.1%}","Filter":"Pass" if q else "WAIT"} for l,s,d,a,c,q in ranking]),hide_index=True)
+        st.caption("Ranked by a Wilson lower-bound heuristic; overlapping market patterns and pair selection can invalidate statistical confidence. Not a future win probability.")
+    else:st.info("No pair has enough fresh data and evaluation cases to rank.")
 view()
