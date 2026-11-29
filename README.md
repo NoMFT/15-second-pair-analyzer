@@ -1,7 +1,3 @@
-# FX signal lab
-Upload app.py and requirements.txt to GitHub root; set Streamlit main file to app.py. Start Synthetic demo first. Settings > Secrets accepts:
-```toml
-TWELVE_DATA_API_KEY = "your key"
-OTCHARTS_API_KEY = "your key"
-```
-Never commit secrets. One selected pair at a time; reset to switch. Live providers require streaming entitlement; OTCharts Lite choose Pocket Option book. 35 consecutive completed bars needed (up to 35 minutes for 60s). No historical warmup. Close browser or stop to end session; stream errors require restart. Demo is random synthetic data, not evidence of profitability. No real orders. Paper settlement is approximate and not broker-verified. Live API not tested with credentials. No persistent trade history beyond session. Not a guaranteed profitable strategy.
+# FX Forecast Lab — 75% filter
+Replace app.py and requirements.txt in your existing repository. Keep Streamlit secrets TWELVE_DATA_API_KEY and OTCHARTS_API_KEY. Start in Synthetic demo. Select source, pairs, expiry and Start / apply.
+Signals require 75% agreement among 30 nearest historical close-price patterns, at least 30 chronological evaluation cases for the same direction and 75% wins among those cases. Ties count as non-wins. WAIT is expected and may persist indefinitely. Uses close-price momentum and EMA features, not full OHLC candlestick shapes. Live tick versus historical candle-close timing is approximate. Historical results are not independently validated and do not guarantee future outcomes. Live API connections inherited from prior version are unverified. Regular forex sub-minute history must accumulate from ticks. No automatic trading or Telegram.

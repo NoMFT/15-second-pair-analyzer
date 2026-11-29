@@ -1,5 +1,5 @@
-streamlit>=1.37,<2
-requests>=2.31
-numpy>=1.24
-pandas>=2
-websocket-client>=1.7
+streamlit>=1.37
+numpy
+pandas
+requests
+websocket-client
