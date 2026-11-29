@@ -48,21 +48,21 @@ class Feed:
         except Exception as e:self.error='Feed stopped: '+type(e).__name__+' (check key, plan and market hours)'
 
 st.title('FX signal lab')
-st.warning('Experimental paper-trading signals only. No verified trading edge. Feed prices, Telegram latency and broker execution can differ.')
-source=st.sidebar.selectbox('Data source',['Synthetic demo','Twelve Data forex','OTCharts OTC']); pair=st.sidebar.selectbox('Pair',['EURUSD_otc','GBPUSD_otc','USDJPY_otc','AUDUSD_otc'] if source=='OTCharts OTC' else ['EUR/USD','GBP/USD','USD/JPY','AUD/USD']); expiry=st.sidebar.selectbox('Expiry / bar duration (seconds)',[5,15,30,60]); payout=st.sidebar.number_input('Simulated payout %',1,100,92); alerts=st.sidebar.checkbox('Telegram paper alerts'); token=key('OTCHARTS_API_KEY' if source=='OTCharts OTC' else 'TWELVE_DATA_API_KEY'); tg=key('TELEGRAM_BOT_TOKEN'); chat=key('TELEGRAM_CHAT_ID')
+st.warning('Experimental paper-trading signals only. No verified trading edge. Feed prices and broker execution can differ.')
+source=st.sidebar.selectbox('Data source',['Synthetic demo','Twelve Data forex','OTCharts OTC']); pair=st.sidebar.selectbox('Pair',['EURUSD_otc','GBPUSD_otc','USDJPY_otc','AUDUSD_otc'] if source=='OTCharts OTC' else ['EUR/USD','GBP/USD','USD/JPY','AUD/USD']); expiry=st.sidebar.selectbox('Expiry / bar duration (seconds)',[5,15,30,60]); payout=st.sidebar.number_input('Simulated payout %',1,100,92); token=key('OTCHARTS_API_KEY' if source=='OTCharts OTC' else 'TWELVE_DATA_API_KEY')
 if 'feed' not in st.session_state:st.session_state.feed=None
 if st.sidebar.button('Stop') and st.session_state.feed:st.session_state.feed.stop.set();st.session_state.feed=None
 if st.sidebar.button('Start / reset'):
     if st.session_state.feed:st.session_state.feed.stop.set();st.session_state.feed=None
     if source!='Synthetic demo' and not token:st.error('Missing API key in Secrets')
     else:
-        st.session_state.feed=Feed(source,pair,token);st.session_state.lab={'config':(source,pair,expiry,payout,alerts),'bars':{},'trades':[],'last':0,'call':'WAIT','tick':0,'price':0,'telegram':''}
+        st.session_state.feed=Feed(source,pair,token);st.session_state.lab={'config':(source,pair,expiry,payout),'bars':{},'trades':[],'last':0,'call':'WAIT','tick':0,'price':0}
 @st.fragment(run_every=1)
 def dashboard():
     feed=st.session_state.feed
     if not feed:st.info('Select a feed and press Start / reset. Demo needs no keys.');return
-    x=st.session_state.lab; src,sym,n,pay,notify=x['config'];st.caption(f'{src} | {sym} | {n}s | {feed.error}');
-    if (source,pair,expiry,payout,alerts)!=x['config']:st.warning('Settings changed; press Start / reset to apply.')
+    x=st.session_state.lab; src,sym,n,pay=x['config'];st.caption(f'{src} | {sym} | {n}s | {feed.error}');
+    if (source,pair,expiry,payout)!=x['config']:st.warning('Settings changed; press Start / reset to apply.')
     while not feed.q.empty():
         t,p=feed.q.get();
         if t<x['tick']:continue
@@ -76,15 +76,9 @@ def dashboard():
             x['call']=signal([x['bars'][k] for k in done[-150:]]) if fresh and contiguous else 'WAIT'
             if x['call']!='WAIT':
                 tr={'signal':x['call'],'entry':p,'due':t+n,'result':'OPEN'};x['trades'].append(tr)
-                if notify and tg and chat:
-                    msg=f'PAPER ONLY | {src} | {sym} | {x["call"]} | {n}s | entry {p:.6f} | not a verified trade recommendation'
-                    def send(message):
-                        try:requests.post('https://api.telegram.org/bot'+tg+'/sendMessage',json={'chat_id':chat,'text':message},timeout=5).raise_for_status();x['telegram']='Telegram sent'
-                        except Exception:x['telegram']='Telegram failed; check token/chat ID'
-                    threading.Thread(target=send,args=(msg,),daemon=True).start()
         if len(x['bars'])>300:del x['bars'][min(x['bars'])]
     stale=not x['tick'] or abs(time.time()-x['tick'])>3
-    st.metric('Experimental paper signal','WAIT' if stale else x['call']);st.caption('Stale / no recent tick' if stale else f'Latest price {x["price"]:.6f}');st.caption(x['telegram']);
+    st.metric('Experimental paper signal','WAIT' if stale else x['call']);st.caption('Stale / no recent tick' if stale else f'Latest price {x["price"]:.6f}');
     if x['bars']:st.line_chart(pd.Series(x['bars']).rename('Price'))
     trades=x['trades']; w=sum(t['result']=='WIN' for t in trades); l=sum(t['result']=='LOSS' for t in trades); a,b,c=st.columns(3);a.metric('Settled wins / losses',f'{w} / {l}');b.metric('Paper win rate',f'{w/(w+l):.1%}' if w+l else '—');c.metric('Paper P/L (1 unit stake)',f'{w*pay/100-l:.2f}');st.caption('Ties, voids and open contracts excluded from win rate. Entry/expiry approximated by feed ticks.');st.dataframe(pd.DataFrame(trades[-100:]),use_container_width=True)
 dashboard()
